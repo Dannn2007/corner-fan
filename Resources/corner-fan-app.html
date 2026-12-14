@@ -1,0 +1,2144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Corner Fan · 右下角扇面快捷启动</title>
+<style>
+  /* =========================================================
+   * Corner Fan · Liquid Glass
+   * 材质令牌参考 glisse（Apple Liquid Glass 的网页实现）：
+   *   玻璃 = 底色 + 饱和度提升的模糊 + 0.5px 描边 + 双层投影 + 镜面高光
+   * 这里没有真实 backdrop（窗口本身透明，背后是桌面），
+   * 所以用「渐变 + 内高光 + 边缘折射」把玻璃感画出来。
+   * ========================================================= */
+  :root {
+    --tile: 50px;
+
+    --accent: #0a84ff;
+    --accent-deep: #0060df;
+
+    --text: #1d1d1f;
+    --text-dim: rgba(29, 29, 31, .56);
+
+    /* 玻璃 */
+    --glass-alpha: .45;
+    --disc: 255, 255, 255;
+
+    /* 蚀刻线（凹槽 = 暗线 + 亮线，苹果的 hairline 习惯） */
+    --etch-dark: rgba(16, 22, 38, .105);
+    --etch-light: rgba(255, 255, 255, .85);
+
+    /* 卡片 / 浮层 */
+    --card-bg: rgba(252, 252, 253, .82);
+    --card-line: rgba(16, 22, 38, .09);
+    --card-fg: #1d1d1f;
+    --card-fg-dim: rgba(29, 29, 31, .55);
+    --card-shadow: 0 24px 60px rgba(16, 22, 38, .22),
+                   0 2px 8px rgba(16, 22, 38, .08),
+                   inset 0 .5px 0 rgba(255, 255, 255, .85);
+    --ghost-bg: rgba(16, 22, 38, .045);
+    --ghost-line: rgba(16, 22, 38, .11);
+    --field-bg: rgba(255, 255, 255, .92);
+    --hover-tint: rgba(16, 22, 38, .055);
+
+    --slot-empty-bg: rgba(255, 255, 255, .10);
+    --slot-empty-line: rgba(16, 22, 38, .10);
+    --slot-plus: rgba(29, 29, 31, .38);
+
+    /* 苹果的缓动：入场用「快出慢停」，交互动作用轻微回弹 */
+    --ease-out: cubic-bezier(.16, 1, .3, 1);
+    --ease-in: cubic-bezier(.4, 0, 1, 1);
+    --spring: cubic-bezier(.34, 1.32, .48, 1);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    cursor: default;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  /* 渐变只挂在 body 上：这样 body.native 置透明后整块画布才真正透明
+     （若 html 也带背景，根元素背景会传播到画布，原生面板便无法透出桌面） */
+  body {
+    background:
+      radial-gradient(1100px 700px at 78% 18%, #2b4a7a 0%, transparent 55%),
+      radial-gradient(900px 600px at 20% 85%, #372a5e 0%, transparent 60%),
+      linear-gradient(150deg, #14152a 0%, #101a30 55%, #0b1220 100%);
+  }
+
+  /* ===== 顶部提示（demo 页深色壁纸，固定用浅色字） ===== */
+  .hint {
+    position: fixed; top: 30px; right: 36px;
+    color: rgba(255,255,255,.55);
+    font-size: 13px; line-height: 1.8;
+    text-align: right;
+    pointer-events: none;
+  }
+  .hint b { color: #f5f6f8; font-weight: 500; }
+  .hint .kbd {
+    display: inline-block; padding: 1px 7px; margin: 0 2px;
+    border-radius: 5px;
+    background: rgba(255,255,255,.10);
+    border: 1px solid rgba(255,255,255,.16);
+    font-size: 11.5px;
+    color: #f5f6f8;
+  }
+
+  /* ===== 热区 + 角落呼吸提示 ===== */
+  #hotzone {
+    position: fixed; right: 0; bottom: 0;
+    width: 120px; height: 120px;
+    border-top-left-radius: 100%;
+    z-index: 100;
+  }
+  /* 扇面展开后热区必须让位，否则它会盖住最内圈格子、吃掉红 × 的点击 */
+  body.fan-open #hotzone, body.edit #hotzone { pointer-events: none; }
+  #cornerHint {
+    position: fixed; right: 0; bottom: 0;
+    width: 22px; height: 22px;
+    border-top-left-radius: 100%;
+    border-top: 1.5px solid rgba(255,255,255,.22);
+    border-left: 1.5px solid rgba(255,255,255,.22);
+    opacity: 0;
+    transition: opacity .3s;
+    pointer-events: none;
+    z-index: 99;
+  }
+  #cornerHint.near { opacity: 1; }
+  body.fan-open #cornerHint { opacity: 0; }
+
+  /* ===== 扇面容器 ===== */
+  /* 480×480 的统一坐标系锚在右下角：无论面板是 420 还是 480，
+     几何都从角点量起，多出来的部分只是被视口裁掉。 */
+  #fan {
+    position: fixed; right: 0; bottom: 0;
+    width: 480px; height: 480px;
+    pointer-events: none;
+    z-index: 90;
+    opacity: 0;
+    transform: scale(.94);
+    transform-origin: right bottom;
+    transition: opacity .16s var(--ease-in), transform .24s var(--ease-in);
+    /* 环境光：角落外面一层极淡的白，让扇面「浮」在桌面上 */
+    filter: drop-shadow(0 0 26px rgba(255, 255, 255, .10));
+  }
+  #fan.show {
+    opacity: 1; transform: scale(1); pointer-events: auto;
+    transition: opacity .14s ease-out, transform .42s var(--ease-out);
+  }
+
+  #glassLayer {
+    position: absolute; inset: 0;
+    width: 480px; height: 480px;
+    pointer-events: none;
+    overflow: visible;
+  }
+  #glassLayer .plate { fill: url(#plateGrad); }
+  /* 使用者可调的不透明度：直接作用在渐变的 stop 上 */
+  #glassLayer stop.ga { stop-opacity: calc(var(--glass-alpha) + .13); }
+  #glassLayer stop.gb { stop-opacity: calc(var(--glass-alpha) + .04); }
+  #glassLayer stop.gc { stop-opacity: calc(var(--glass-alpha) - .09); }
+  #glassLayer .rim { fill: none; stroke: url(#rimGrad); stroke-width: 1; }
+  /* 最外一道极淡的暗边：白色玻璃压在浅色壁纸上时，靠它把轮廓立住 */
+  #glassLayer .rimDark { fill: none; stroke: rgba(16,22,38,.10); stroke-width: 1; }
+  #glassLayer .rimLit { fill: none; stroke: rgba(255,255,255,.55); stroke-width: 1; }
+  /* 环带分隔：一道极细的暗线 + 上方一点白，读作「蚀刻」而不是画上去的框 */
+  #glassLayer .sep { fill: none; stroke: var(--etch-dark); stroke-width: 1; }
+  #glassLayer .sepLit { fill: none; stroke: var(--etch-light); stroke-width: 1; }
+  #glassLayer .tick { stroke: url(#tickFade); stroke-width: 1; }
+
+  #slotLayer { position: absolute; inset: 0; pointer-events: none; }
+
+  /* 角落 + 按钮：编辑模式（添加 / 移除链接） */
+  /* 统一 + 号规格：15px 长、1.8px 粗的圆头线段（角标按钮与空圈共用） */
+  #plusBtn, .slot.empty .plus {
+    --plus-len: 15px;
+    --plus-thick: 1.8px;
+  }
+  #plusBtn::before, #plusBtn::after,
+  .slot.empty .plus::before, .slot.empty .plus::after {
+    content: '';
+    position: absolute; left: 50%; top: 50%;
+    background: currentColor; border-radius: var(--plus-thick);
+    transform: translate(-50%, -50%);
+  }
+  #plusBtn::before, .slot.empty .plus::before { width: var(--plus-len); height: var(--plus-thick); }
+  #plusBtn::after,  .slot.empty .plus::after  { width: var(--plus-thick); height: var(--plus-len); }
+
+  /* + 号：贴角落，圆底完全落在扇面中心缺口内（半径 ≤ 48 < 缺口 60） */
+  #plusBtn {
+    position: absolute; right: 12px; bottom: 12px;
+    width: 36px; height: 36px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--accent);
+    cursor: pointer; pointer-events: auto;
+    background: rgba(10,132,255,.12);
+    box-shadow: inset 0 0 0 .5px rgba(255,255,255,.9);
+    transition: transform .34s var(--spring), background .22s ease;
+  }
+  #plusBtn:hover { background: rgba(10,132,255,.20); transform: scale(1.08); }
+  body.edit #plusBtn { background: rgba(10,132,255,.26); transform: rotate(45deg); }
+
+  /* ===== 格子 ===== */
+  .slot {
+    position: absolute;
+    width: var(--tile); height: var(--tile);
+    margin: 0;
+    border-radius: 13px;          /* 连续圆角方块，比正圆更接近 iOS */
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    pointer-events: auto;
+    opacity: 0;
+    /* 从角点方向「吸」出来：位移量由 JS 按坐标给出 */
+    transform: translate(var(--tx, 0px), var(--ty, 0px)) scale(.55);
+    transition:
+      transform .32s var(--ease-out),
+      opacity .22s ease,
+      box-shadow .2s ease, background .2s ease, filter .2s ease;
+  }
+  #fan.show .slot { opacity: 1; transform: translate(0, 0) scale(1); }
+
+  /* 空格子：极淡的玻璃面上一个蚀刻圆环 */
+  .slot.empty {
+    background: var(--slot-empty-bg);
+    box-shadow:
+      inset 0 0 0 1px var(--slot-empty-line),
+      inset 0 1px 0 rgba(255,255,255,.85),
+      0 .5px 0 rgba(255,255,255,.55);
+  }
+  .slot.empty .plus {
+    position: absolute; left: 0; top: 0; right: 0; bottom: 0;
+    color: var(--slot-plus);
+    opacity: 0;
+    transition: opacity .16s, transform .26s var(--spring);
+    pointer-events: none;
+  }
+  .slot.empty:hover {
+    background: rgba(255,255,255,.42);
+    box-shadow:
+      inset 0 0 0 1px rgba(255,255,255,.9),
+      inset 0 1px 1px rgba(255,255,255,.9),
+      inset 0 -2px 6px rgba(16,22,38,.05);
+  }
+  .slot.empty:hover .plus { opacity: 1; transform: scale(1.12); }
+  /* 编辑模式：柔和的实线环 + 极淡底色（虚线会显得廉价，和实心瓷片不是一族） */
+  body.edit .slot.empty {
+    background: color-mix(in srgb, var(--accent) 6%, rgba(255,255,255,.26));
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+  body.edit .slot.empty:hover {
+    background: color-mix(in srgb, var(--accent) 12%, rgba(255,255,255,.30));
+    box-shadow:
+      inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 72%, transparent),
+      0 0 0 6px color-mix(in srgb, var(--accent) 11%, transparent);
+  }
+  body.edit .slot.empty .plus { opacity: 1; color: var(--accent); }
+
+  /* 已填充：彩色渐变方块 */
+  .slot.filled {
+    background: var(--tile-bg, linear-gradient(160deg, #5AA2FF, #2D6BDE));
+    box-shadow:
+      0 8px 18px rgba(16,22,38,.20),
+      0 1px 2px rgba(16,22,38,.12),
+      inset 0 1px 0 rgba(255,255,255,.34),
+      inset 0 -1px 0 rgba(0,0,0,.10);
+  }
+  /* 真实系统图标：去掉底板，让 macOS 图标自己的圆角和外阴影说话 */
+  .slot.filled.ic-mode {
+    background: transparent;
+    box-shadow: none;
+  }
+  .slot .ic {
+    width: 100%; height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    filter: drop-shadow(0 3px 5px rgba(16,22,38,.26))
+            drop-shadow(0 1px 1px rgba(16,22,38,.10));
+  }
+
+  /* 网址条目：字母方块 + 右下角「运行中」小点 */
+  .slot .liveDot {
+    position: absolute; right: 2px; bottom: 2px;
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #34c759;
+    box-shadow: 0 0 0 2px rgba(255,255,255,.95);
+    pointer-events: none;
+  }
+  .slot .appTile {
+    width: 100%; height: 100%;
+    border-radius: 13px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--tile-bg, linear-gradient(160deg, #5AA2FF, #2D6BDE));
+    box-shadow:
+      0 8px 18px rgba(16,22,38,.20),
+      0 1px 2px rgba(16,22,38,.12),
+      inset 0 1px 0 rgba(255,255,255,.34),
+      inset 0 -1px 0 rgba(0,0,0,.10);
+    color: #fff; font-size: 19px; font-weight: 600; letter-spacing: .2px;
+    text-shadow: 0 1px 2px rgba(0,0,0,.22);
+    pointer-events: none;
+  }
+  /* 网址条目拿到站点 favicon：改成白底方块 + 居中标志（Safari 网页 App 图标的做法），
+     没有 favicon 才退回字母渐变块 */
+  .slot .appTile.urlTile.hasFav {
+    background: linear-gradient(180deg, #ffffff 0%, #f1f4f9 100%);
+    box-shadow:
+      0 8px 18px rgba(16,22,38,.20),
+      0 1px 2px rgba(16,22,38,.12),
+      inset 0 0 0 .5px rgba(16,22,38,.08),
+      inset 0 1px 0 rgba(255,255,255,.95);
+  }
+  .slot .appTile.urlTile .favImg {
+    width: 70%; height: 70%;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+  }
+  /* 只剩彩色底板的 .slot.filled 时，内层已经画了底板，外层不要重复投影 */
+  .slot.filled:has(.appTile) {
+    background: transparent;
+    box-shadow: none;
+  }
+  .slot .glyph {
+    font-size: 22px;
+    filter: drop-shadow(0 1px 2px rgba(0,0,0,.20));
+    pointer-events: none;
+  }
+  .slot .ext {
+    position: absolute; bottom: 3px; right: 6px;
+    font-size: 8.5px; font-weight: 600;
+    letter-spacing: .3px;
+    color: rgba(255,255,255,.88);
+    text-shadow: 0 1px 2px rgba(0,0,0,.5);
+    pointer-events: none;
+  }
+
+  .slot:hover {
+    transform: scale(1.09) translateY(-1px) !important;
+    z-index: 10;
+  }
+  .slot.filled:hover {
+    filter: brightness(1.05) saturate(1.04);
+  }
+  .slot.filled:hover:not(.ic-mode) .appTile,
+  .slot.filled:hover:has(.appTile) .appTile {
+    box-shadow:
+      0 14px 28px rgba(16,22,38,.26),
+      0 2px 4px rgba(16,22,38,.14),
+      inset 0 1px 0 rgba(255,255,255,.38);
+  }
+  .slot:active { transform: scale(.94) !important; }
+
+  .slot.dragover {
+    transform: scale(1.22) !important;
+    box-shadow:
+      0 0 0 2px var(--accent),
+      0 0 0 8px color-mix(in srgb, var(--accent) 18%, transparent),
+      0 0 30px color-mix(in srgb, var(--accent) 42%, transparent) !important;
+  }
+
+  /* 格子自带的悬停气泡：已由扇形外的弧形名称条取代 */
+  .slot .tip { display: none !important; }
+
+  /* ===== 弧形名称条：位于扇形外部、正中央（45°），文字沿弧排布 ===== */
+  #hoverLayer {
+    position: fixed; right: 0; bottom: 0;
+    width: 480px; height: 480px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s ease;
+    z-index: 92;
+  }
+  body.hovering #hoverLayer { opacity: 1; }
+  body.edit #hoverLayer { opacity: 0 !important; }
+  #hoverLayer .hoverPlate {
+    fill: rgba(30, 32, 40, .86);
+    stroke: rgba(30, 32, 40, .86);
+    stroke-width: 7;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 6px 18px rgba(10, 14, 24, .34));
+  }
+  #hoverLayer .hoverCap {
+    font: 600 12.5px -apple-system, "PingFang SC", sans-serif;
+    fill: #ffffff;
+    letter-spacing: .3px;
+  }
+
+  /* ===== 右键菜单 ===== */
+  #ctxmenu {
+    position: fixed;
+    min-width: 172px;
+    background: var(--card-bg);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    border: .5px solid var(--card-line);
+    border-radius: 12px;
+    padding: 5px;
+    z-index: 200;
+    display: none;
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+  }
+  #ctxmenu .head {
+    padding: 6px 12px 7px;
+    color: var(--card-fg-dim); font-size: 11px;
+    border-bottom: .5px solid var(--card-line);
+    margin-bottom: 4px;
+    max-width: 210px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #ctxmenu .mi {
+    padding: 7px 12px;
+    border-radius: 7px;
+    color: var(--card-fg); font-size: 13px;
+    cursor: pointer;
+    display: flex; align-items: center; gap: 8px;
+    transition: background .12s ease;
+  }
+  #ctxmenu .mi:hover { background: var(--hover-tint); }
+  #ctxmenu .mi.danger:hover { background: #ff453a; color: #fff; }
+
+  /* ===== 添加输入框：放在页面里，而不是 AppKit 模态窗 =====
+     Accessory App（无 Dock 图标）里 NSAlert 常常拿不到 key window，
+     表现就是"对话框弹出来了但一个字都打不进去"。
+     页内输入框只依赖"面板是 key"，而这一点鼠标点击已经证明成立了。 */
+  #askBox {
+    position: fixed; left: 16px; top: 16px; width: 278px;
+    background: var(--card-bg);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    border: .5px solid var(--card-line);
+    border-radius: 16px;
+    padding: 14px;
+    z-index: 210;
+    display: none;
+    box-shadow: var(--card-shadow);
+  }
+  #askBox.show { display: block; animation: cardIn .24s var(--ease-out); }
+  @keyframes cardIn {
+    from { opacity: 0; transform: translateY(6px) scale(.98); }
+    to   { opacity: 1; transform: none; }
+  }
+  #askBox .abT { color: var(--card-fg); font-size: 13px; font-weight: 600; letter-spacing: .1px; margin-bottom: 9px; }
+  #askBox input {
+    width: 100%; box-sizing: border-box;
+    background: var(--field-bg);
+    border: .5px solid var(--ghost-line);
+    border-radius: 9px;
+    color: var(--card-fg); font-size: 13px;
+    padding: 8px 11px; outline: none;
+    font-family: inherit;
+    box-shadow: inset 0 1px 2px rgba(16,22,38,.04);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  #askBox input::placeholder { color: var(--card-fg-dim); }
+  #askBox input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3.5px rgba(10,132,255,.16);
+  }
+  #askBox .abRow { display: flex; gap: 7px; margin-top: 10px; }
+  #askBox button {
+    flex: 1; border: .5px solid var(--ghost-line);
+    background: var(--ghost-bg); color: var(--card-fg);
+    font-size: 12px; padding: 7px 6px; border-radius: 9px;
+    cursor: pointer; font-family: inherit;
+    white-space: nowrap;                 /* 「选择文件/App」以前会折成两行 */
+    transition: background .14s ease, border-color .14s ease, transform .14s ease;
+  }
+  #askBox button.primary {
+    background: var(--accent); border-color: transparent; color: #fff; font-weight: 500;
+    box-shadow: 0 1px 2px rgba(10,132,255,.30), inset 0 1px 0 rgba(255,255,255,.22);
+  }
+  #askBox button:hover { transform: translateY(-.5px); border-color: rgba(10,132,255,.40); }
+  #askBox button.primary:hover { filter: brightness(1.06); border-color: transparent; }
+  #askBox button:active { transform: translateY(0) scale(.985); }
+  #askBox .abH {
+    color: var(--card-fg-dim); font-size: 11px; margin-top: 9px; line-height: 1.55;
+    border-top: .5px solid var(--card-line); padding-top: 8px;
+  }
+  #askBox #askClip { margin-top: 8px; font-size: 11.5px; padding: 6px; }
+  #askKeepRow {
+    display: flex; align-items: flex-start; gap: 7px;
+    margin-top: 9px; color: var(--card-fg); font-size: 12px; cursor: pointer;
+  }
+  #askKeepRow input { width: 13px; height: 13px; margin: 1px 0 0; accent-color: var(--accent); flex: none; }
+  #askKeepRow .k { display: block; color: var(--card-fg-dim); font-size: 10.5px; line-height: 1.45; margin-top: 2px; }
+
+  /* 条目标记：🔒 = 保持登录；绿点 = 那个窗口正开着 */
+  .slot .badge {
+    position: absolute; right: 3px; bottom: 2px;
+    font-size: 10px; line-height: 1; pointer-events: none;
+    text-shadow: 0 0 3px rgba(255,255,255,.85);
+  }
+  .slot .badge.live {
+    right: 2px; bottom: 2px; width: 8px; height: 8px; border-radius: 50%;
+    background: #34c759; box-shadow: 0 0 0 2px rgba(255,255,255,.95); text-shadow: none;
+  }
+
+  /* ===== 编辑态：拖动重排 ===== */
+  body.moving { cursor: grabbing; }
+  body.moving .slot { cursor: grabbing; }
+  .slot.lifting { opacity: .45; transform: scale(.92) !important; }
+  .slot.dropTarget::after {
+    content: ''; position: absolute; inset: -7px; border-radius: 20px;
+    border: 2px solid var(--accent); pointer-events: none;
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  /* 路径失效的条目：橙色小角标，点开前就能看出来 */
+  .slot .badge.broken {
+    right: -1px; bottom: -1px; width: 15px; height: 15px; border-radius: 50%;
+    background: #ff9f0a; color: #fff; font-size: 9px; line-height: 15px;
+    text-align: center; font-weight: 700; text-shadow: none;
+    box-shadow: 0 0 0 1.5px rgba(255,255,255,.95);
+  }
+  /* Toast 里的「撤销」 */
+  #toast .undo {
+    flex: none; padding: 4px 9px;
+    border: .5px solid rgba(255,255,255,.24); border-radius: 7px;
+    background: rgba(255,255,255,.14); color: #fff;
+    font: 600 11.5px -apple-system, sans-serif; cursor: pointer;
+  }
+  #toast .undo:hover { background: rgba(255,255,255,.26); }
+  #toast .msg { min-width: 0; }
+
+  /* 正在编辑的目标圈：脉冲高亮，明确"加到哪个圈" */
+  .slot.asking::after {
+    content: ''; position: absolute; inset: -5px; border-radius: 18px;
+    border: 2px solid var(--accent); pointer-events: none;
+    animation: askPulse 1.1s ease-in-out infinite;
+  }
+  @keyframes askPulse {
+    0%, 100% { transform: scale(1); opacity: .95; }
+    50%      { transform: scale(1.07); opacity: .45; }
+  }
+
+  /* 编辑模式已填充格子的移除角标 */
+  .slot .rm {
+    position: absolute; top: -4px; right: -4px;
+    width: 17px; height: 17px; border-radius: 50%;
+    background: #ff453a; color: #fff;
+    font-size: 11px; line-height: 17px; text-align: center; font-weight: 500;
+    box-shadow: 0 0 0 1.5px rgba(255,255,255,.95), 0 2px 6px rgba(16,22,38,.24);
+    transition: transform .16s var(--spring);
+    display: none; pointer-events: auto;
+  }
+  body.edit .slot.filled .rm { display: block; }
+  .slot .rm:hover { transform: scale(1.12); }
+
+  /* ===== 设置弧环（编辑模式：扇面外再加一层，滑块沿弧度走） ===== */
+  #settingsLayer {
+    position: fixed; right: 0; bottom: 0;
+    width: 480px; height: 480px;
+    opacity: 0;
+    pointer-events: none;          /* 整层穿透，只有弧带可交互 */
+    transform-origin: right bottom;
+    transform: scale(.94);
+    transition: opacity .18s var(--ease-in), transform .26s var(--ease-in);
+    z-index: 95;
+  }
+  body.edit #settingsLayer {
+    opacity: 1;
+    transform: scale(1);
+    transition: opacity .18s ease-out, transform .44s var(--ease-out);
+  }
+  /* 层内元素错峰浮现 */
+  #settingsLayer .plate,
+  #settingsLayer .track,
+  #settingsLayer .fill,
+  #settingsLayer .band,
+  #settingsLayer .divider,
+  #settingsLayer .cap,
+  #settingsLayer .knob {
+    opacity: 0;
+    transition: opacity .15s linear;
+    transition-delay: 0ms;
+  }
+  body.edit #settingsLayer .plate { opacity: 1; transition-delay: 20ms; }
+  body.edit #settingsLayer .divider { opacity: 1; transition-delay: 70ms; }
+  body.edit #settingsLayer .track { opacity: 1; transition-delay: 90ms; }
+  body.edit #settingsLayer .fill { opacity: 1; transition-delay: 130ms; }
+  body.edit #settingsLayer .knob { opacity: 1; transition-delay: 170ms; }
+  body.edit #settingsLayer .cap { opacity: 1; transition-delay: 210ms; }
+  #settingsLayer .plate {
+    fill: url(#setPlateGrad);
+    stroke: rgba(255,255,255,.55);
+    stroke-width: 1;
+    /* 整块弧环都能按下起拖（比隐形弧带宽容），父层的 pointer-events:none 不会阻止子元素 */
+    pointer-events: fill;
+    cursor: pointer;
+  }
+  #settingsLayer .plateEdge { fill: none; stroke: rgba(16,22,38,.10); stroke-width: 1; }
+  #settingsLayer .plateInner { fill: none; stroke: rgba(255,255,255,.60); stroke-width: 1; }
+  /* 弧带命中区：pointer-events: stroke 按描边命中，填色为空也能接收事件 */
+  #settingsLayer .band { fill: none; stroke: none; stroke-width: 44; pointer-events: stroke; cursor: pointer; }
+  #settingsLayer .divider { stroke: rgba(16,22,38,.09); stroke-width: 1; pointer-events: none; }
+  #settingsLayer .track { fill: none; stroke: rgba(16,22,38,.13); stroke-width: 6; stroke-linecap: round; pointer-events: none; }
+  #settingsLayer .fill  { fill: none; stroke: var(--accent); stroke-width: 6; stroke-linecap: round; pointer-events: none; }
+  #settingsLayer .knob  {
+    fill: #fff; stroke: none; pointer-events: none;
+    filter: drop-shadow(0 1px 3px rgba(16,22,38,.30));
+  }
+  #settingsLayer .cap   { font: 500 12.5px var(--font-ui); fill: var(--label-color);
+                          letter-spacing: .4px; pointer-events: none; }
+  #settingsLayer .hint  { font: 500 12px var(--font-ui); fill: var(--label-color); text-anchor: middle; pointer-events: none; }
+
+  :root {
+    --font-ui: -apple-system, "PingFang SC", sans-serif;
+    --label-color: #1d1d1f;
+    --ring-plate-1: #ffffff;
+    --ring-plate-2: #fdfefe;
+    --ring-plate-3: #eef2f8;
+  }
+  #settingsLayer stop.p1 { stop-color: var(--ring-plate-1); stop-opacity: .60; }
+  #settingsLayer stop.p2 { stop-color: var(--ring-plate-2); stop-opacity: .52; }
+  #settingsLayer stop.p3 { stop-color: var(--ring-plate-3); stop-opacity: .44; }
+  #settingsLayer stop.p4 { stop-color: var(--ring-plate-3); stop-opacity: .38; }
+
+  /* ===== Toast ===== */
+  body.native #toast { left: 12px; right: auto; bottom: 12px; transform: translateY(16px) scale(.96); max-width: 280px; }
+  body.native #toast.show { transform: translateY(0) scale(1); }
+  #toast {
+    position: fixed; left: 50%; bottom: 52px;
+    transform: translateX(-50%) translateY(16px) scale(.96);
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 15px;
+    background: rgba(28, 30, 38, .92);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    border: .5px solid rgba(255,255,255,.14);
+    border-radius: 12px;
+    color: #fff; font-size: 12.5px; font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .22s ease, transform .34s var(--ease-out);
+    z-index: 300;
+    box-shadow: 0 16px 40px rgba(0,0,0,.32);
+    max-width: 250px;
+  }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+  #toast .ico { font-size: 15px; line-height: 1; }
+  #toast b { color: #fff; font-weight: 600; }
+  #toast .sub { display: block; color: rgba(255,255,255,.62); font-size: 11px; margin-top: 1px; }
+
+  /* 原生模式：透明背景；+ 由原生 NSButton 承担（页面内的隐藏） */
+  body.native #plusBtn { display: none; }
+  body.native #hotzone { display: none; }
+  body.native { background: transparent !important; }
+  body.native .hint { display: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    #fan, .slot, #settingsLayer, #toast { transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<div class="hint">
+  <b>Corner Fan — 右下角扇面启动器</b><br>
+  鼠标移到 <b>屏幕右下角</b> 呼出扇面<br>
+  从桌面 / 访达 <b>拖拽文件或 App 图标</b> 进格子即可添加<br>
+  <span class="kbd">单击</span>打开 · <span class="kbd">右键</span>移除 · <span class="kbd">Esc</span> 收起
+</div>
+
+<div id="cornerHint"></div>
+<div id="hotzone"></div>
+
+<div id="fan">
+  <svg id="glassLayer" xmlns="http://www.w3.org/2000/svg"></svg>
+  <div id="slotLayer"></div>
+  <div id="plusBtn">+</div>
+</div>
+
+<div id="ctxmenu">
+  <div class="head" id="ctx-name"></div>
+  <div class="mi" id="mi-open">🚀 打开</div>
+  <div class="mi" id="mi-session" style="display:none">🔒 设为保持登录</div>
+  <div class="mi" id="mi-closesession" style="display:none">⏹ 关闭它的窗口</div>
+  <div class="mi" id="mi-addurl" style="display:none">🔗 写入网址…</div>
+  <div class="mi" id="mi-pickfile" style="display:none">📂 选择文件…</div>
+  <div class="mi danger" id="mi-remove">✕ 移除此快捷方式</div>
+  <div class="mi danger" id="mi-quit" style="margin-top:4px;border-top:1px solid rgba(0,0,0,.07);border-radius:0">⏻ 退出 CornerFan</div>
+</div>
+
+<div id="askBox">
+  <div class="abT">添加到这里</div>
+  <input id="askInput" type="text" placeholder="https://example.com" spellcheck="false" autocomplete="off">
+  <div class="abRow">
+    <button id="askOk" class="primary">写入网址</button>
+    <button id="askPick">选择文件</button>
+    <button id="askCancel">取消</button>
+  </div>
+  <label id="askKeepRow"><input type="checkbox" id="askKeep"> 保持登录<span class="k">关了浏览器也不用重新登录（由 CornerFan 自己承载这个页面）</span></label>
+  <div class="abH">回车 = 写入网址 · Esc = 取消<br>文件 / App 用「选择文件」，或直接拖进来</div>
+  <button id="askClip" style="width:100%">📋  用剪贴板里的网址 / 文件</button>
+</div>
+
+<svg id="settingsLayer" xmlns="http://www.w3.org/2000/svg"></svg>
+<svg id="hoverLayer" xmlns="http://www.w3.org/2000/svg"></svg>
+
+<div id="toast"></div>
+
+<script>
+/* =========================================================
+ * Corner Fan · 右下角四层扇面快捷启动器
+ *   第1层 2 格 / 第2层 4 格 / 第3层 6 格 / 第4层 6 格（最外圈）
+ *   径向对齐：8° 与 82° 两条边贯穿四层，每层在自己的角度带里等分
+ *   几何全部从右下角量起，统一在 480×480 的坐标系里画
+ * 拖入即添加 · 单击打开 · 右键移除
+ * ========================================================= */
+
+/* ---------- 坐标系 ---------- */
+const SIDE = 480;          // 设计画布边长（= 编辑模式面板边长）
+const CORNER = 480;        // 角点坐标（右下角）
+const TILE = 50;           // 格子边长
+
+/* ---------- 四层扇面 ----------
+ * band = [内半径, 外半径]，相邻两层共用一条边界 → 分隔弧正好落在交界上
+ * r    = 图标中心半径（该层的视觉中线）
+ * 角度在 8°..82° 之间按 count 等分，图标落在扇区正中、分隔线落在扇区边界 */
+const LAYERS = [
+  { count: 2, r: 94,  band: [62, 131] },
+  { count: 4, r: 168, band: [131, 205] },
+  { count: 6, r: 242, band: [205, 279] },
+  { count: 8, r: 316, band: [279, 356] },   // ← 最外圈 8 格：弧间距 62px，与内圈 63px 基本一致
+];
+const TOTAL = LAYERS.reduce((n, l) => n + l.count, 0);
+
+// 整 90° 象限：两条直边正好贴住屏幕的右边缘和下边缘
+const FAN_START = 0, FAN_END = 90;
+const PLATE_IN = 62, PLATE_OUT = 356;      // 玻璃底板的内外半径
+const HOVER_R = 384;                       // 名称条所在半径（底板之外）
+
+/* 彩瓷片调色盘（iOS 风格渐变对） */
+const PALETTE = [
+  ['#5AA2FF', '#2D6BDE'],
+  ['#8B7CF6', '#5B4BC4'],
+  ['#FF8A65', '#E05A3A'],
+  ['#4FD1A5', '#1F9E77'],
+  ['#F472B6', '#C2418A'],
+  ['#FFC94D', '#DB9A1F'],
+  ['#6EE7F0', '#2AA5B8'],
+  ['#F87171', '#C22E2E'],
+];
+const RED = ['#F87171', '#C22E2E'];
+const GREEN = ['#4ADE80', '#159E52'];
+
+const STORE_KEY = 'cornerFan.native.v3';
+const IS_NATIVE = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.bridge);
+
+const fan = document.getElementById('fan');
+const slotLayer = document.getElementById('slotLayer');
+const hotzone = document.getElementById('hotzone');
+const cornerHint = document.getElementById('cornerHint');
+const ctxmenu = document.getElementById('ctxmenu');
+const ctxName = document.getElementById('ctx-name');
+const toastEl = document.getElementById('toast');
+
+let items = load();
+let hideTimer = null;
+let ctxTarget = null;
+
+/* ---------- 数据 ---------- */
+function load() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(STORE_KEY)); } catch (e) {}
+  if (Array.isArray(raw)) {
+    // 旧版本存的是 12 格 → 补到 18 格；多出来的格子保持空，不迁移任何东西
+    const a = raw.slice(0, TOTAL);
+    while (a.length < TOTAL) a.push(null);
+    return a;
+  }
+  if (IS_NATIVE) return new Array(TOTAL).fill(null);  // 原生版从空白开始，拖什么有什么
+  const demo = new Array(TOTAL).fill(null);
+  demo[0] = { name: '访达', glyph: '🗂️', c: PALETTE[0], kind: 'app' };
+  demo[1] = { name: '终端', glyph: '⌨️', c: PALETTE[6], kind: 'app' };
+  demo[2] = { name: '备忘录', glyph: '📝', c: PALETTE[5], kind: 'app' };
+  demo[3] = { name: 'Xcode', glyph: '🔨', c: PALETTE[1], kind: 'app' };
+  demo[5] = { name: '音乐', glyph: '🎵', c: PALETTE[4], kind: 'app' };
+  demo[6] = { name: 'ELEC1200 复习笔记.pdf', glyph: '📄', ext: 'PDF', c: RED, kind: 'file' };
+  demo[9] = { name: '毕业设计', glyph: '📁', c: GREEN, kind: 'folder' };
+  return demo;
+}
+function save() {
+  // QA 截图钩子会在注入测试数据前把 __noSave 置位：
+  // 截图是「只看不写」的，绝不能把演示数据写进用户的真实配置（吃过一次亏）。
+  if (window.__noSave) return;
+  // 图标是派生数据（base64 平均 14KB/个），不落盘：
+  // 以前 16 条就有 208KB，每次保存都要 stringify 整包。启动时按 path 重取即可。
+  const slim = items.map(it => {
+    if (!it) return null;
+    const copy = Object.assign({}, it);
+    delete copy.ic;
+    return copy;
+  });
+  localStorage.setItem(STORE_KEY, JSON.stringify(slim));
+}
+
+/* ---------- 几何工具 ---------- */
+const svgNS = 'http://www.w3.org/2000/svg';
+const el = (name, attrs) => {
+  const n = document.createElementNS(svgNS, name);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  return n;
+};
+const rad = deg => deg * Math.PI / 180;
+const xy = (r, deg) => ({ x: CORNER - r * Math.cos(rad(deg)), y: CORNER - r * Math.sin(rad(deg)) });
+const arcPath = (r, a0, a1) => {
+  const p0 = xy(r, a0), p1 = xy(r, a1);
+  return `M ${p0.x.toFixed(2)} ${p0.y.toFixed(2)} A ${r} ${r} 0 0 1 ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`;
+};
+
+/// 带圆角的环形扇区：四个角用二次贝塞尔收边，避免锐角显得廉价
+function roundedSector(rIn, rOut, a0, a1, cr) {
+  const daO = cr / rOut * 180 / Math.PI;
+  const daI = cr / rIn * 180 / Math.PI;
+  const A = xy(rOut - cr, a0);
+  const B = xy(rOut, a0 + daO);
+  const C0 = xy(rOut, a0);
+  const D = xy(rOut, a1 - daO);
+  const E = xy(rOut - cr, a1);
+  const C1 = xy(rOut, a1);
+  const F = xy(rIn + cr, a1);
+  const G = xy(rIn, a1 - daI);
+  const C2 = xy(rIn, a1);
+  const H = xy(rIn, a0 + daI);
+  const I = xy(rIn + cr, a0);
+  const C3 = xy(rIn, a0);
+  const f = p => `${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+  return `M ${f(A)}`
+       + ` Q ${f(C0)} ${f(B)}`
+       + ` A ${rOut} ${rOut} 0 0 1 ${f(D)}`
+       + ` Q ${f(C1)} ${f(E)}`
+       + ` L ${f(F)}`
+       + ` Q ${f(C2)} ${f(G)}`
+       + ` A ${rIn} ${rIn} 0 0 0 ${f(H)}`
+       + ` Q ${f(C3)} ${f(I)}`
+       + ` Z`;
+}
+
+/* ---------- 玻璃底板 ---------- */
+function buildGlass() {
+  const svg = document.getElementById('glassLayer');
+  svg.setAttribute('viewBox', `0 0 ${SIDE} ${SIDE}`);
+  svg.innerHTML = '';
+
+  const defs = el('defs', {});
+
+  // 底色：以角点为圆心的径向渐变 —— 近角落里更实、到外缘更透，
+  // 这样玻璃有「从桌面里浮起来」的层次，而不是一整块死白
+  const plate = el('radialGradient', {
+    id: 'plateGrad', gradientUnits: 'userSpaceOnUse',
+    cx: CORNER, cy: CORNER, r: PLATE_OUT,
+  });
+  plate.appendChild(el('stop', { offset: '0',   'class': 'ga', 'stop-color': '#ffffff' }));
+  plate.appendChild(el('stop', { offset: '.55', 'class': 'gb', 'stop-color': '#f4f7fd' }));
+  plate.appendChild(el('stop', { offset: '1',   'class': 'gc', 'stop-color': '#e4ecf7' }));
+  defs.appendChild(plate);
+
+  // 镜面高光：光源在左上方（扇面外侧），沿外弧最亮，向角点衰减
+  const rim = el('linearGradient', {
+    id: 'rimGrad', x1: '0', y1: '0', x2: '.75', y2: '1',
+  });
+  rim.appendChild(el('stop', { offset: '0',   'stop-color': '#ffffff', 'stop-opacity': '.92' }));
+  rim.appendChild(el('stop', { offset: '.5',  'stop-color': '#ffffff', 'stop-opacity': '.62' }));
+  rim.appendChild(el('stop', { offset: '1',   'stop-color': '#ffffff', 'stop-opacity': '.34' }));
+  defs.appendChild(rim);
+
+  // 径向分隔线：同一个渐变给所有线用（都从角点发散），两端淡出
+  const tick = el('radialGradient', {
+    id: 'tickFade', gradientUnits: 'userSpaceOnUse',
+    cx: CORNER, cy: CORNER, r: PLATE_OUT,
+  });
+  tick.appendChild(el('stop', { offset: '.12', 'stop-color': '#101626', 'stop-opacity': '0' }));
+  tick.appendChild(el('stop', { offset: '.26', 'stop-color': '#101626', 'stop-opacity': '.055' }));
+  tick.appendChild(el('stop', { offset: '.80', 'stop-color': '#101626', 'stop-opacity': '.055' }));
+  tick.appendChild(el('stop', { offset: '1',   'stop-color': '#101626', 'stop-opacity': '0' }));
+  defs.appendChild(tick);
+
+  // 单层柔和投影：苹果的浮层是一层很近的接触影 + 一层很淡的环境影，
+  // 两层叠在同一个 filter 里会互相投影（上一版就糊成一圈粗灰边），所以只留一层。
+  const shadow = el('filter', {
+    id: 'plateShadow', x: '-25%', y: '-25%', width: '150%', height: '150%',
+  });
+  shadow.appendChild(el('feDropShadow', {
+    dx: '0', dy: '9', stdDeviation: '18',
+    'flood-color': '#0a1220', 'flood-opacity': '.20',
+  }));
+  defs.appendChild(shadow);
+
+  svg.appendChild(defs);
+
+  const body = roundedSector(PLATE_IN, PLATE_OUT, FAN_START, FAN_END, 16);
+
+  // 镜面扫光：贴着外弧最亮，往角点方向 60% 就衰减没了
+  const sheen = el('linearGradient', {
+    id: 'sheenGrad', x1: '0', y1: '0', x2: '.62', y2: '1',
+    gradientUnits: 'objectBoundingBox',
+  });
+  sheen.appendChild(el('stop', { offset: '0',   'stop-color': '#ffffff', 'stop-opacity': '.42' }));
+  sheen.appendChild(el('stop', { offset: '.35', 'stop-color': '#ffffff', 'stop-opacity': '.14' }));
+  sheen.appendChild(el('stop', { offset: '.62', 'stop-color': '#ffffff', 'stop-opacity': '0' }));
+  defs.appendChild(sheen);
+
+  svg.appendChild(el('path', {
+    'class': 'plate', d: body, filter: 'url(#plateShadow)',
+    'shape-rendering': 'geometricPrecision',
+  }));
+  svg.appendChild(el('path', { 'class': 'sheen', d: body, fill: 'url(#sheenGrad)' }));
+
+  // 环带分隔弧：先画亮线，再错开 1px 画暗线 → 凹槽（蚀刻）而不是描边框
+  LAYERS.slice(0, -1).forEach(layer => {
+    const r = layer.band[1];
+    svg.appendChild(el('path', { 'class': 'sepLit', d: arcPath(r - .5, FAN_START, FAN_END) }));
+    svg.appendChild(el('path', { 'class': 'sep',    d: arcPath(r + .5, FAN_START, FAN_END) }));
+  });
+
+  // 不画放射状分隔线。四层靠「等间距 + 图标本身」就能读出来；
+  // 画上去会变成饼图/飞镖盘，是上一版最显廉价的细节。
+
+  // 玻璃厚度：外弧内缩 2.5px 的细高光 + 最外圈 1px 的折射边
+  svg.appendChild(el('path', {
+    'class': 'rimLit',
+    d: arcPath(PLATE_OUT - 2.5, FAN_START + 1.2, FAN_END - 1.2),
+  }));
+  svg.appendChild(el('path', {
+    'class': 'rimDark', d: body, 'shape-rendering': 'geometricPrecision',
+  }));
+  svg.appendChild(el('path', {
+    'class': 'rim', d: body, 'shape-rendering': 'geometricPrecision',
+  }));
+}
+
+/* ---------- 网址条目：站点图标（favicon） ----------
+ * 网址快捷方式原来只显示域名首字母。能拿到站点自己的图标就显示图标
+ * （白底小方块 + 居中标志），拿不到才退回字母块。
+ * 只试站点自己的根路径，不走第三方图标服务（Google/DDG 在国内可能连不上）。 */
+const FAV = {};        // host -> undefined 未探测 | null 探测中 | '' 没有 | URL 可用
+
+function favCandidates(host) {
+  return [
+    'https://' + host + '/favicon.ico',
+    'https://' + host + '/apple-touch-icon.png',
+  ];
+}
+function resolveFavicon(host) {
+  if (FAV[host] !== undefined) return;
+  FAV[host] = null;
+  const list = favCandidates(host);
+  let i = 0;
+  (function next() {
+    if (i >= list.length) { FAV[host] = ''; return; }
+    const url = list[i++];
+    const img = new Image();
+    img.onload = () => {
+      if (!img.naturalWidth) { next(); return; }
+      FAV[host] = url;
+      // 同域名的网址条目一起换成图标
+      items.forEach((it, idx) => {
+        if (it && it.kind === 'url' && hostOf(it.url) === host) {
+          const el = slotEl(idx);
+          if (el) renderSlot(el);
+        }
+      });
+    };
+    img.onerror = next;
+    img.src = url;
+  })();
+}
+
+/* ---------- 生成格子 ---------- */
+function buildSlots() {
+  slotLayer.innerHTML = '';
+  let idx = 0;
+  LAYERS.forEach((layer, li) => {
+    const sector = (FAN_END - FAN_START) / layer.count;
+    for (let i = 0; i < layer.count; i++) {
+      const deg = FAN_START + (i + 0.5) * sector;
+      const ang = rad(deg);
+      const x = layer.r * Math.cos(ang);
+      const y = layer.r * Math.sin(ang);
+
+      const slot = document.createElement('div');
+      slot.className = 'slot';
+      slot.dataset.idx = idx;
+      const half = TILE / 2;   // --tile/2，直接按中心点定位，避免 margin 补偿方向搞反
+      slot.style.right = (x - half) + 'px';
+      slot.style.bottom = (y - half) + 'px';
+      // 从角点方向「吸」出来：位移朝角点，配合 scale 形成收拢感
+      slot.style.setProperty('--tx', (x * 0.07).toFixed(1) + 'px');
+      slot.style.setProperty('--ty', (y * 0.07).toFixed(1) + 'px');
+      // 错峰：由内向外一圈圈铺开，同一圈再顺时针几毫秒
+      slot.style.transitionDelay = (li * 28 + i * 5) + 'ms';
+
+      slot.dataset.deg = deg.toFixed(2);
+      slot.innerHTML = '<div class="tip"><div class="nm"></div><div class="ty"></div></div>';
+      slotLayer.appendChild(slot);
+      bindSlot(slot);
+      idx++;
+    }
+  });
+  renderAll();
+}
+
+
+function renderSlot(slot) {
+  const idx = +slot.dataset.idx;
+  const it = items[idx];
+  slot.querySelectorAll('.glyph, .ext, .plus, .rm, .ic, .appTile, .liveDot, .badge').forEach(n => n.remove());
+  slot.classList.remove('ic-mode');
+  const tip = slot.querySelector('.tip');
+  if (it) {
+    if (!it.c) it.c = PALETTE[idx % PALETTE.length];
+    slot.style.setProperty('--tile-bg', `linear-gradient(160deg, ${it.c[0]}, ${it.c[1]})`);
+    slot.classList.add('filled');
+    slot.classList.remove('empty');
+    if (it.ic) {
+      // macOS 真实图标（NSWorkspace 取回的 PNG dataURL）
+      slot.classList.add('ic-mode');
+      const img = document.createElement('img');
+      img.className = 'ic';
+      img.src = it.ic;
+      slot.appendChild(img);
+    } else if (it.kind === 'url') {
+      // 网址：优先用站点 favicon；拿不到才显示域名首字母方块
+      const host = hostOf(it.url);
+      const fav = FAV[host];
+      const tile = document.createElement('div');
+      tile.className = 'appTile urlTile';
+      if (fav) {
+        tile.classList.add('hasFav');
+        const img = document.createElement('img');
+        img.className = 'favImg';
+        img.src = fav;
+        tile.appendChild(img);
+      } else {
+        const label = (it.name || it.url || '?').replace(/^www\./i, '');
+        tile.textContent = (label || '?').slice(0, 1).toUpperCase();
+        if (fav === undefined) resolveFavicon(host);   // 第一次见到这个域名：去探测
+      }
+      slot.appendChild(tile);
+    } else if (it.kind === 'app' || /\.app$/i.test(it.name || '')) {
+      // 拿不到系统图标（文件已移动 / 路径失效）→ App 风格方块 + 首字母
+      const tile = document.createElement('div');
+      tile.className = 'appTile';
+      tile.textContent = ((it.name || '?').replace(/\.app$/i, '') || '?').slice(0, 1).toUpperCase();
+      slot.appendChild(tile);
+    } else {
+      const g = document.createElement('div');
+      g.className = 'glyph';
+      g.textContent = it.glyph;
+      slot.appendChild(g);
+      if (it.ext) {
+        const e = document.createElement('div');
+        e.className = 'ext';
+        e.textContent = it.ext;
+        slot.appendChild(e);
+      }
+    }
+    tip.querySelector('.nm').textContent = it.name;
+    const kind = it.kind || (it.ext ? 'file' : 'app');
+    const keep = kind === 'url' && it.mode === 'session';
+    tip.querySelector('.ty').textContent =
+      it.broken && it.path ? '⚠️ 原路径已失效 · 重新拖一份进来'
+                     : kind === 'url' ? (keep ? '保持登录 · 点开＝浏览器 + 常驻窗口（右键可改）' : '网址 · 点击用默认浏览器打开')
+                     : kind === 'folder' ? '文件夹'
+                     : kind === 'app' ? '应用程序'
+                     : (it.ext ? it.ext + ' 文件' : '文件');
+    if (keep) {
+      const isLive = liveURLs.indexOf(it.url) >= 0;
+      const b = document.createElement('div');
+      b.className = isLive ? 'badge live' : 'badge';
+      if (!isLive) b.textContent = '\u{1F512}';
+      slot.appendChild(b);
+    }
+    if (it.broken && it.path && !it.ic) {
+      const br = document.createElement('div');
+      br.className = 'badge broken';
+      br.textContent = '!';
+      slot.appendChild(br);
+    }
+    const rm = document.createElement('div');
+    rm.className = 'rm';
+    rm.textContent = '×';
+    slot.appendChild(rm);
+
+  } else {
+    slot.style.removeProperty('--tile-bg');
+    slot.classList.remove('filled');
+    slot.classList.add('empty');
+    const p = document.createElement('div');
+    p.className = 'plus';           // 由 CSS 伪元素绘制两条线段（与角标 + 同规格）
+    slot.appendChild(p);
+    tip.querySelector('.nm').textContent = '空格子';
+    tip.querySelector('.ty').textContent = '双击添加 · 拖入文件或链接';
+  }
+}
+function renderAll() {
+  slotLayer.querySelectorAll('.slot').forEach(renderSlot);
+}
+
+/* ---------- 编辑态：拖动重排 ----------
+ * 不用 HTML5 dragstart（WKWebView 里会和原生拖拽会话打架），
+ * 直接 mousedown/mousemove/mouseup 自己实现：移动超过 5px 才算拖动，
+ * 松手时落在另一个格子上就交换两者。 */
+let moveFrom = -1, moveArmed = false, moveActive = false, moveTo = -1;
+let moveStart = null, suppressClick = false;
+
+function slotEl(idx) { return slotLayer.querySelector('.slot[data-idx="' + idx + '"]'); }
+
+function beginMove(idx, ev) {
+  moveFrom = idx; moveArmed = true; moveActive = false; moveTo = -1;
+  moveStart = { x: ev.clientX, y: ev.clientY };
+}
+function updateMove(ev) {
+  if (!moveArmed) return;
+  if (!moveActive) {
+    if (Math.hypot(ev.clientX - moveStart.x, ev.clientY - moveStart.y) < 5) return;
+    moveActive = true;
+    const from = slotEl(moveFrom);
+    if (from) from.classList.add('lifting');
+    document.body.classList.add('moving');
+  }
+  const over = slotAtPage(ev.clientX, ev.clientY);
+  const idx = over ? +over.dataset.idx : -1;
+  if (idx !== moveTo) {
+    slotLayer.querySelectorAll('.slot.dropTarget').forEach(e => e.classList.remove('dropTarget'));
+    if (over && idx !== moveFrom) over.classList.add('dropTarget');
+    moveTo = idx;
+  }
+}
+function endMove() {
+  if (!moveArmed) return;
+  if (moveActive) {
+    if (moveTo >= 0 && moveTo !== moveFrom) swapSlots(moveFrom, moveTo);
+    suppressClick = true;      // 拖动结束后紧跟的 click 不要再触发"打开"
+    slotLayer.querySelectorAll('.slot.lifting, .slot.dropTarget')
+      .forEach(e => e.classList.remove('lifting', 'dropTarget'));
+    document.body.classList.remove('moving');
+  }
+  moveArmed = false; moveActive = false; moveFrom = -1; moveTo = -1;
+}
+
+/* ---------- 交互 ---------- */
+function showToast(icon, html, action) {
+  toastEl.innerHTML = `<span class="ico">${icon}</span><span class="msg">${html}</span>`;
+  if (action) {
+    const b = document.createElement('button');
+    b.className = 'undo';
+    b.textContent = action.label;
+    b.addEventListener('click', ev => { ev.stopPropagation(); hideToast(); action.run(); });
+    toastEl.appendChild(b);
+  }
+  toastEl.classList.add('show');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(hideToast, action ? 5200 : 2400);
+}
+function hideToast() { toastEl.classList.remove('show'); }
+
+function bindSlot(slot) {
+  slot.addEventListener('mousedown', e => {
+    if (!editMode || e.button !== 0) return;
+    if (e.target.classList.contains('rm')) return;
+    if (!items[+slot.dataset.idx]) return;
+    beginMove(+slot.dataset.idx, e);
+  });
+
+  slot.addEventListener('click', e => {
+    e.stopPropagation();
+    if (suppressClick) { suppressClick = false; return; }
+    const idx = +slot.dataset.idx;
+    // 编辑模式：点红色 × 角标移除
+    if (e.target.classList.contains('rm')) {
+      deleteAt(idx);
+      return;
+    }
+    const it = items[idx];
+    if (it) { activate(it, e); return; }
+    // 空圈：不做「单击=填网址」（240ms 定时器分不清单击/双击，手慢会同时弹两个窗口）
+    if (!editMode) { showToast('🔧', '先点 <b>+</b> 进入编辑模式，再双击空圈添加'); return; }
+    // 输入框已开着：点别的空圈就换目标，别把已输入的内容清掉
+    if (askBox.classList.contains('show')) { openAskBox(idx, true); return; }
+    // 单击空圈 = 打开「添加到这里」卡片。
+    // 【不要】在这里自动读剪贴板直接写入 —— 用户看不到内容、也没机会确认，
+    // 会莫名其妙多出一条（实测被塞进过一个剪贴板里的网址）。写入必须由用户在卡片里确认。
+    openAskBox(idx);
+  });
+
+  // 编辑模式：双击空圈 → 页内「添加到这里」输入框（写网址 or 选文件/App，两条路都留）
+  slot.addEventListener('dblclick', e => {
+    e.stopPropagation();
+    const idx = +slot.dataset.idx;
+    if (!items[idx] && editMode) openAskBox(idx);
+  });
+
+  slot.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    e.stopPropagation();
+    ctxTarget = slot;
+    const it = items[+slot.dataset.idx];
+    const empty = !it;
+    {   // 空圈：改成显式的两项「写入网址 / 选择文件」，不再靠单击双击猜
+      const add = document.getElementById('mi-addurl');
+      const pick = document.getElementById('mi-pickfile');
+      const show = empty && IS_NATIVE;
+      if (add) add.style.display = show ? 'block' : 'none';
+      if (pick) pick.style.display = show ? 'block' : 'none';
+      const open = document.getElementById('mi-open');
+      const rm = document.getElementById('mi-remove');
+      if (open) open.style.display = empty ? 'none' : 'block';
+      if (rm) rm.style.display = empty ? 'none' : 'block';
+      // 网址条目：多一项「设为/取消保持登录」，以及"窗口正开着"时的关闭项
+      const isURL = !empty && it.kind === 'url';
+      const keep = isURL && it.mode === 'session';
+      const ses = document.getElementById('mi-session');
+      const cls = document.getElementById('mi-closesession');
+      if (ses) {
+        ses.style.display = isURL ? 'block' : 'none';
+        ses.textContent = keep ? '🌐 改为在浏览器打开' : '🔒 设为保持登录';
+      }
+      if (cls) cls.style.display = (keep && liveURLs.indexOf(it.url) >= 0) ? 'block' : 'none';
+    }
+    ctxName.textContent = it ? it.name : '空圈';
+    ctxmenu.style.display = 'block';
+    ctxmenu.style.left = Math.min(e.clientX, innerWidth - 200) + 'px';
+    ctxmenu.style.top = Math.min(e.clientY, innerHeight - 110) + 'px';
+  });
+
+  slot.addEventListener('mouseenter', () => {
+    const it = items[+slot.dataset.idx];
+    if (it) showHoverLabel(it.name, +slot.dataset.deg);
+  });
+  slot.addEventListener('mouseleave', hideHoverLabel);
+
+  slot.addEventListener('dragover', e => {
+    if (!editMode) return;          // 非编辑模式不接拖拽，也不给落点反馈
+    e.preventDefault();
+    slot.classList.add('dragover');
+  });
+  slot.addEventListener('dragleave', () => slot.classList.remove('dragover'));
+  slot.addEventListener('drop', e => {
+    e.preventDefault();
+    slot.classList.remove('dragover');
+    handleDrop(e, +slot.dataset.idx);
+  });
+}
+
+function glyphFor(name, isDir) {
+  name = String(name || '');
+  const lower = name.toLowerCase();
+  // .app 包在文件系统里是目录，但语义上是应用：先判 App，再判文件夹
+  if (lower.endsWith('.app')) return { glyph: '🚀', ext: 'APP', c: null, kind: 'app' };
+  if (isDir || !name.includes('.')) return { glyph: '📁', ext: '', c: GREEN, kind: 'folder' };
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const map = {
+    app: ['🚀', 'APP'], dmg: ['💿', 'DMG'],
+    pdf: ['📄', 'PDF', RED], doc: ['📝', 'DOC'], docx: ['📝', 'DOC'],
+    txt: ['📄', 'TXT'], md: ['📄', 'MD'],
+    xls: ['📊', 'XLS'], xlsx: ['📊', 'XLS'], csv: ['📊', 'CSV'],
+    key: ['📽️', 'KEY'], ppt: ['📽️', 'PPT'], pptx: ['📽️', 'PPT'],
+    png: ['🖼️', 'PNG'], jpg: ['🖼️', 'JPG'], jpeg: ['🖼️', 'JPG'],
+    gif: ['🖼️', 'GIF'], heic: ['🖼️', 'HEIC'],
+    mp4: ['🎬', 'MP4'], mov: ['🎬', 'MOV'], mp3: ['🎵', 'MP3'],
+    zip: ['🗜️', 'ZIP'], html: ['🌐', 'HTML'], js: ['🟨', 'JS'],
+    py: ['🐍', 'PY'], swift: ['🈁', 'SW'], c: ['⚙️', 'C'],
+  };
+  const m = map[ext];
+  if (m) return { glyph: m[0], ext: m[1], c: m[2] || null, kind: 'file' };
+  return { glyph: '📦', ext: ext.slice(0, 4).toUpperCase(), c: null, kind: 'file' };
+}
+
+function handleDrop(e, idx) {
+  if (!editMode) {
+    showToast('🔒', '先点 <b>+</b> 进入编辑模式<span class="sub">编辑模式下才能往格子里加东西</span>');
+    return;
+  }
+  const dt = e.dataTransfer;
+  if (!dt) return;
+  if (dt.files && dt.files.length) {
+    const f = dt.files[0];
+    const g = glyphFor(f.name, f.type === '' && !f.name.includes('.'));
+    items[idx] = {
+      name: f.name, glyph: g.glyph, ext: g.ext, kind: g.kind,
+      c: g.c || PALETTE[idx % PALETTE.length],
+    };
+    save(); renderAll();
+    showToast('✅', `<b>${escapeHtml(f.name)}</b> 已添加<span class="sub">demo 无法获取完整路径，真实版会记录绝对路径直接 open</span>`);
+    return;
+  }
+  // 浏览器拖链接进来：dataTransfer 里是 text/uri-list / text/plain，不是 file
+  const uri = firstURI(dt.getData('text/uri-list')) || firstURI(dt.getData('text/plain'));
+  if (uri) { addURLAt(idx, uri, hostOf(uri)); return; }
+  const text = dt.getData('text/plain');
+  if (text) {
+    const g = glyphFor(text, false);
+    items[idx] = {
+      name: text, glyph: g.glyph, ext: g.ext, kind: g.kind,
+      c: g.c || PALETTE[idx % PALETTE.length],
+    };
+    save(); renderAll();
+    showToast('✅', `<b>${escapeHtml(text)}</b> 已添加`);
+  }
+}
+
+/** text/uri-list 可能多行、# 为注释；只取第一条 http(s) 链接 */
+function firstURI(raw) {
+  if (!raw) return '';
+  for (const line of String(raw).split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    if (/^https?:\/\//i.test(t)) return t;
+  }
+  return '';
+}
+
+function hostOf(url) {
+  try { return new URL(url).host.replace(/^www\./i, '') || url; } catch (e) { return url; }
+}
+
+function activate(it, ev) {
+  if (it.kind === 'url' && it.url) {
+    // 直接用系统默认浏览器（Chrome）打开，不再由 CornerFan 自承载
+    if (IS_NATIVE) {
+      if (it.mode === 'session') {   // 保持登录：本 App 承载保活 + 同时开一份浏览器
+        window.webkit.messageHandlers.bridge.postMessage(
+          { type: 'openSession', url: it.url, name: it.name, alsoBrowser: true });
+        showToast('🔒', `已打开 <b>${escapeHtml(it.name)}</b>`
+          + '<span class="sub">浏览器 + 保持登录的窗口都开了；首次请在 CornerFan 的窗口里登录一次</span>');
+      } else {
+        window.webkit.messageHandlers.bridge.postMessage({ type: 'openExternal', url: it.url });
+        showToast('🌐', `已在默认浏览器打开 <b>${escapeHtml(it.name)}</b>`);
+      }
+    } else {
+      window.open(it.url, '_blank');
+      showToast('🌐', `打开 <b>${escapeHtml(it.name)}</b><span class="sub">原生版：NSWorkspace 交给默认浏览器</span>`);
+    }
+    return;
+  }
+  if (IS_NATIVE && it.path) {
+    window.webkit.messageHandlers.bridge.postMessage({ type: 'open', path: it.path });
+    showToast(it.glyph, `已打开 <b>${escapeHtml(it.name)}</b>`);
+  } else if (IS_NATIVE) {
+    showToast('⚠️', `<b>${escapeHtml(it.name)}</b> 未绑定真实路径<span class="sub">请从访达重新拖入一次</span>`);
+  } else {
+    showToast(it.glyph, `打开 <b>${escapeHtml(it.name)}</b><span class="sub">真实实现：NSWorkspace.open() / open 命令启动</span>`);
+  }
+}
+
+/* ---------- 原生拖入：Swift 侧拦截，传入真实绝对路径 ---------- */
+function slotAtPage(x, y) {
+  for (const s of slotLayer.querySelectorAll('.slot')) {
+    const r = s.getBoundingClientRect();
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return s;
+  }
+  return null;
+}
+
+/** 清掉拖拽高亮（.dragover = 放大 + 蓝圈 + 光晕，必须有人负责清） */
+function clearDragHighlight() {
+  slotLayer.querySelectorAll('.slot.dragover').forEach(s => s.classList.remove('dragover'));
+}
+window.clearDragHighlight = clearDragHighlight;
+
+let lastDragTick = 0;
+
+function cornerFanNativeDrag(x, y) {
+  lastDragTick = Date.now();
+  clearDragHighlight();
+  // 只有编辑模式才接受添加；平时拖东西经过不亮圈，免得暗示「这里能放」
+  if (!editMode) return;
+  const slot = slotAtPage(x, y);
+  if (slot) slot.classList.add('dragover');
+}
+
+/** 原生侧拖拽结束/被取消 —— 这条消息以前根本不存在，所以高亮会永远亮着 */
+function cornerFanNativeDragEnd() { clearDragHighlight(); }
+window.cornerFanNativeDragEnd = cornerFanNativeDragEnd;
+
+// 兜底：面板外的松手、系统取消拖拽等情况下原生消息可能到不了，1.2s 没动静就自己清
+setInterval(() => {
+  if (slotLayer.querySelector('.slot.dragover') && Date.now() - lastDragTick > 1200) clearDragHighlight();
+}, 400);
+
+// 网页自身的拖拽（HTML5 路径）也要清干净
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) clearDragHighlight(); });
+document.addEventListener('dragend', clearDragHighlight);
+document.addEventListener('drop', () => setTimeout(clearDragHighlight, 0));
+
+/* 放到某个格子：目标已占用时**不覆盖** —— 原来的条目挪到第一个空位，
+   整盘满了才拒绝。以前是无条件覆盖，拖错一格就丢一条。 */
+function placeAt(idx, item) {
+  let moved = null;
+  if (items[idx]) {
+    const free = items.findIndex(x => !x);
+    if (free < 0) return { ok: false };
+    moved = items[idx];
+    items[free] = moved;
+  }
+  items[idx] = item;
+  return { ok: true, moved };
+}
+
+/** 扇面内两个格子交换（编辑态拖动重排） */
+function swapSlots(a, b) {
+  if (a === b || a < 0 || b < 0) return false;
+  if (!items[a] && !items[b]) return false;
+  const t = items[a]; items[a] = items[b]; items[b] = t;
+  save(); renderAll();
+  return true;
+}
+
+let undoState = null;
+function deleteAt(idx) {
+  const it = items[idx];
+  if (!it) return;
+  undoState = { idx, item: it };
+  items[idx] = null;
+  save(); renderAll();
+  showToast('🗑️', `已移除 <b>${escapeHtml(it.name)}</b>`, { label: '撤销', run: undoDelete });
+}
+function undoDelete() {
+  if (!undoState) return;
+  let idx = undoState.idx;
+  const item = undoState.item;
+  undoState = null;
+  if (items[idx]) {
+    const free = items.findIndex(x => !x);
+    if (free < 0) { showToast('⚠️', '扇面已满，撤销失败'); return; }
+    idx = free;
+  }
+  items[idx] = item;
+  save(); renderAll();
+  showToast('↩️', `已恢复 <b>${escapeHtml(item.name)}</b>`);
+}
+
+function addItemAt(idx, path, isDir) {
+  const name = path.split('/').filter(Boolean).pop() || path;
+  const g = glyphFor(name, isDir);
+  const r = placeAt(idx, {
+    name, glyph: g.glyph, ext: g.ext, kind: g.kind,
+    c: g.c || PALETTE[idx % PALETTE.length],
+    path,
+  });
+  if (!r.ok) { showToast('⚠️', '扇面已满，先移除一个再添加'); return; }
+  save(); renderAll();
+  requestIcon(idx);
+  showToast('✅', `<b>${escapeHtml(name)}</b> 已添加`
+    + (r.moved ? `<span class="sub">原来的「${escapeHtml(r.moved.name)}」挪到了空位</span>`
+               : `<span class="sub">${escapeHtml(path)}</span>`));
+}
+window.addItemAt = addItemAt;
+
+function addURLAt(idx, url, name, mode) {
+  const fresh = {
+    name: name || url,
+    url,
+    kind: 'url',
+    glyph: '🌐',
+    c: PALETTE[idx % PALETTE.length],
+  };
+  if (mode === 'session') fresh.mode = 'session';   // 保持登录：本 App 承载
+  const r = placeAt(idx, fresh);
+  if (!r.ok) { showToast('⚠️', '扇面已满，先移除一个再添加'); return; }
+  save(); renderAll();
+  const keep = mode === 'session';
+  showToast(keep ? '🔒' : '🌐', `<b>${escapeHtml(fresh.name)}</b> 已添加`
+    + `<span class="sub">${escapeHtml(url)}</span>`
+    + (keep ? '<span class="sub">保持登录：点开就是已登录状态</span>' : ''));
+}
+window.addURLAt = addURLAt;
+
+// 常驻网页加载完后拿到真实标题 → 回填更好的名字
+function renameURL(url, title) {
+  let hit = false;
+  items.forEach(it => {
+    if (it && it.kind === 'url' && it.url === url) {
+      const t = String(title).trim().slice(0, 40);
+      if (t && t !== it.name) { it.name = t; hit = true; }
+    }
+  });
+  if (hit) { save(); renderAll(); }
+}
+window.renameURL = renameURL;
+
+/** 原生同步：哪些「保持登录」窗口正开着 → 重画角标 */
+function setLiveURLs(list) {
+  liveURLs = Array.isArray(list) ? list.slice() : [];
+  renderAll();
+}
+window.setLiveURLs = setLiveURLs;
+
+// 双击 + / 双击空圈：同一个输入框里给出「写网址 / 选文件 App」两条路
+function askItemAny() {
+  const idx = items.findIndex(it => !it);
+  if (idx < 0) { showToast('⚠️', '扇面已满，先移除一个再添加'); return; }
+  openAskBox(idx);
+}
+window.askItemAny = askItemAny;
+// 菜单「添加网址…」：同样落到第一个空圈（页内输入框）
+function askURLAny() { askItemAny(); }
+window.askURLAny = askURLAny;
+
+/* ---------- 页内「添加到这里」输入框 ---------- */
+let askIdx = -1;
+const askBox = document.getElementById('askBox');
+const askInput = document.getElementById('askInput');
+
+function openAskBox(idx, keepText) {
+  if (!(idx >= 0) || items[idx]) return;
+  const kc = document.getElementById('askKeep');
+  if (kc && !keepText) kc.checked = false;   // 每次打开都回到默认：不保持登录
+  // 输入框只在编辑模式里有意义（菜单栏入口也走这里）→ 先补上编辑模式，
+  // 这样"退出编辑 = 输入框消失"就是一条闭环规则，不会有例外路径
+  if (!editMode && IS_NATIVE && typeof toggleEditMode === 'function') toggleEditMode();
+  askIdx = idx;
+  askBox.classList.add('show');
+  if (!keepText) askInput.value = '';
+  slotLayer.querySelectorAll('.slot.asking').forEach(s => s.classList.remove('asking'));
+  const slot = slotLayer.querySelector('.slot[data-idx="' + idx + '"]');
+  if (slot) slot.classList.add('asking');
+  // 让原生侧把面板顶成 key、把第一响应者交给 WebView——页内输入框才真的收得到键盘
+  if (IS_NATIVE && window.webkit) {
+    window.webkit.messageHandlers.bridge.postMessage({ type: 'focusInput', on: true });
+  }
+  setTimeout(() => { askInput.focus(); askInput.select(); }, 30);
+}
+window.openAskBox = openAskBox;
+
+function closeAskBox() {
+  if (askIdx < 0) return;
+  askIdx = -1;
+  askBox.classList.remove('show');
+  slotLayer.querySelectorAll('.slot.asking').forEach(s => s.classList.remove('asking'));
+  if (IS_NATIVE && window.webkit) {
+    window.webkit.messageHandlers.bridge.postMessage({ type: 'focusInput', on: false });
+  }
+}
+window.closeAskBox = closeAskBox;
+
+/** 输入框只属于编辑模式：任何"离开编辑模式"的路径都要调它 */
+function closeAskBoxIfOpen() {
+  if (askBox && askBox.classList.contains('show')) closeAskBox();
+}
+window.closeAskBoxIfOpen = closeAskBoxIfOpen;
+
+/* ===== 输入框的编辑快捷键（由原生侧本地监视器调用）=====
+   本 App 是 LSUIElement，没有主菜单 → ⌘C/⌘V/⌘A 没有 key equivalent 可路由，
+   这个 <input> 就永远收不到标准编辑动作（用户报障：没法复制粘贴网页进来）。
+   原生侧在事件派发前拦下这些组合键，转发到这里自己实现。 */
+function askInsert(text) {
+  if (askIdx < 0) return;
+  const i = askInput, s = (i.selectionStart ?? i.value.length), e = (i.selectionEnd ?? s);
+  i.value = i.value.slice(0, s) + text + i.value.slice(e);
+  const c = s + String(text).length;
+  if (i.setSelectionRange) i.setSelectionRange(c, c);
+  i.focus();
+}
+window.askInsert = askInsert;
+
+function askSelectAll() { if (askIdx >= 0) { askInput.focus(); askInput.select(); } }
+window.askSelectAll = askSelectAll;
+
+function askCopy() { if (askIdx >= 0) { askInput.focus(); document.execCommand('copy'); } }
+window.askCopy = askCopy;
+
+function askCut() { if (askIdx >= 0) { askInput.focus(); document.execCommand('cut'); } }
+window.askCut = askCut;
+
+function askUndo() { if (askIdx >= 0) { askInput.focus(); document.execCommand('undo'); } }
+window.askUndo = askUndo;
+
+function commitAskBox() {
+  const raw = askInput.value.trim();
+  if (!raw) {
+    showToast('⚠️', '先输入网址<span class="sub">要加文件就点「选择文件」</span>');
+    askInput.focus();
+    return;
+  }
+  let u = raw;
+  if (!/^https?:\/\//i.test(u)) {
+    // 没写 scheme 才补；已经写了别的 scheme（如 mailto:）就明确拒绝
+    if (/^[a-z][a-z0-9+.-]*:/i.test(u)) {
+      showToast('⚠️', '只支持 http/https 网址'); askInput.focus(); return;
+    }
+    u = 'https://' + u;
+  }
+  const idx = askIdx;
+  const keep = !!(document.getElementById('askKeep') || {}).checked;   // 卡片里的「保持登录」
+  closeAskBox();
+  addURLAt(idx, u, hostOf(u), keep ? 'session' : 'browser');
+}
+window.commitAskBox = commitAskBox;
+
+/** 原生侧说剪贴板里没有可用的网址/文件 */
+function clipboardMiss() {
+  showToast('📋', '剪贴板里没有网址或文件<span class="sub">可以把链接直接拖到圆圈上</span>');
+}
+window.clipboardMiss = clipboardMiss;
+
+// 📋 = 把剪贴板里的**网址填进输入框**（只填不提交），让用户看一眼再回车确认。
+// 剪贴板里是文件时不需要确认，原生侧会直接添加（文件没法显示在网址框里）。
+document.getElementById('askClip').addEventListener('click', () => {
+  if (askIdx < 0) return;
+  if (IS_NATIVE) window.webkit.messageHandlers.bridge.postMessage({ type: 'clipboardFill', idx: askIdx });
+});
+document.getElementById('askOk').addEventListener('click', commitAskBox);
+document.getElementById('askCancel').addEventListener('click', closeAskBox);
+document.getElementById('askPick').addEventListener('click', () => {
+  const idx = askIdx;
+  closeAskBox();
+  if (IS_NATIVE) window.webkit.messageHandlers.bridge.postMessage({ type: 'pick', idx });
+});
+askInput.addEventListener('keydown', e => {
+  e.stopPropagation();
+  if (e.key === 'Enter') { e.preventDefault(); commitAskBox(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeAskBox(); }
+});
+askInput.addEventListener('mousedown', e => e.stopPropagation());
+
+// 原生侧与页面侧可能对同一次拖拽各触发一次（WKWebView 命中 vs 容器兜底），按 key 去重
+let lastDropKey = '', lastDropAt = 0;
+function dropAllowed(key) {
+  const now = performance.now();
+  if (key === lastDropKey && now - lastDropAt < 600) return false;
+  lastDropKey = key; lastDropAt = now;
+  return true;
+}
+
+/** 把落点结果回报给原生侧写日志（拖拽类问题靠它定位是坐标错还是解析错） */
+function reportDrop(kind, x, y, extra) {
+  if (!IS_NATIVE || !window.webkit) return;
+  try {
+    window.webkit.messageHandlers.bridge.postMessage(
+      Object.assign({ type: 'dropResult', kind, x, y }, extra || {}));
+  } catch (e) {}
+}
+
+function cornerFanNativeDrop(payload) {
+  const { x, y, path, isDir, url, name } = payload;
+  slotLayer.querySelectorAll('.slot.dragover').forEach(s => s.classList.remove('dragover'));
+  // 非编辑模式一律拒收：想加东西必须先点右下角 + 进编辑模式
+  if (!editMode) {
+    reportDrop('rejected', x, y);
+    showToast('🔒', '先点右下角 <b>+</b> 进入编辑模式<span class="sub">编辑模式下才能往格子里加东西</span>');
+    return;
+  }
+  const slot = slotAtPage(x, y);
+  if (!slot) {
+    reportDrop('miss', x, y);
+    showToast('⚠️', `松手位置不在圆圈上<span class="sub">页面坐标 (${Math.round(x)}, ${Math.round(y)})，半径 ${Math.round(Math.hypot(CORNER - x, CORNER - y))}</span>`);
+    return;
+  }
+  const idx = +slot.dataset.idx;
+  reportDrop('hit', x, y, { idx });
+  if (url) {   // 从浏览器拖进来的链接
+    if (!dropAllowed('u|' + idx + '|' + url)) return;
+    addURLAt(idx, url, (name && String(name).trim()) || hostOf(url));
+    return;
+  }
+  if (!dropAllowed('f|' + idx + '|' + path)) return;
+  addItemAt(idx, path, isDir);
+}
+window.cornerFanNativeDrag = cornerFanNativeDrag;
+window.cornerFanNativeDrop = cornerFanNativeDrop;
+
+function hideFanNative() {
+  clearDragHighlight();
+  fan.classList.remove('show');
+  document.body.classList.remove('fan-open');
+  exitEditMode();
+}
+window.hideFanNative = hideFanNative;
+
+function requestIcon(idx) {
+  if (IS_NATIVE && items[idx] && items[idx].path && !items[idx].ic) {
+    window.webkit.messageHandlers.bridge.postMessage({ type: 'icon', path: items[idx].path, idx });
+  }
+}
+function cornerFanNativeIcon(idx, dataURL) {
+  const it = items[idx];
+  if (!it) return;
+  if (!dataURL) {                 // 原生侧说：文件不存在 / 取不到图标
+    if (!it.broken) { it.broken = true; renderAll(); }
+    return;
+  }
+  it.ic = dataURL;
+  if (it.broken) delete it.broken;
+  save(); renderAll();
+}
+window.cornerFanNativeIcon = cornerFanNativeIcon;
+function cornerFanSyncIcons() {
+  items.forEach((it, i) => {
+    if (!it || !it.path) return;
+    if (it.ic && it.ic.length > 200000) it.ic = null;   // 旧版 2MB 级图标 → 清掉重取
+    requestIcon(i);
+  });
+  save();
+}
+window.cornerFanSyncIcons = cornerFanSyncIcons;
+
+document.getElementById('mi-open').addEventListener('click', () => {
+  if (ctxTarget) {
+    const it = items[+ctxTarget.dataset.idx];
+    if (it) activate(it);
+  }
+  hideCtx();
+});
+/** 🔒/🌐 切换「保持登录」模式（条目数据层，真正的承载由原生侧负责） */
+document.getElementById('mi-session').addEventListener('click', () => {
+  if (ctxTarget) {
+    const it = items[+ctxTarget.dataset.idx];
+    if (it && it.kind === 'url') {
+      if (it.mode === 'session') {
+        delete it.mode;
+        save(); renderAll();
+        showToast('🌐', `<b>${escapeHtml(it.name)}</b> 改为在默认浏览器打开`);
+      } else {
+        it.mode = 'session';
+        save(); renderAll();
+        showToast('🔒', `<b>${escapeHtml(it.name)}</b> 已设为保持登录`
+          + '<span class="sub">点它会用 CornerFan 自己的窗口打开；在那里登录一次，以后关掉浏览器也不用重登</span>');
+      }
+    }
+  }
+  hideCtx();
+});
+
+/** 关掉这个保持登录的窗口（条目保留） */
+document.getElementById('mi-closesession').addEventListener('click', () => {
+  if (ctxTarget) {
+    const it = items[+ctxTarget.dataset.idx];
+    if (it && it.kind === 'url' && IS_NATIVE) {
+      window.webkit.messageHandlers.bridge.postMessage({ type: 'closeSession', url: it.url });
+      showToast('⏹', `<b>${escapeHtml(it.name)}</b> 的窗口已关闭`);
+    }
+  }
+  hideCtx();
+});
+
+document.getElementById('mi-addurl').addEventListener('click', () => {
+  if (ctxTarget) {
+    const idx = +ctxTarget.dataset.idx;
+    if (!items[idx]) openAskBox(idx);
+  }
+  hideCtx();
+});
+document.getElementById('mi-pickfile').addEventListener('click', () => {
+  if (ctxTarget && IS_NATIVE) {
+    const idx = +ctxTarget.dataset.idx;
+    if (!items[idx]) window.webkit.messageHandlers.bridge.postMessage({ type: 'pick', idx });
+  }
+  hideCtx();
+});
+document.getElementById('mi-remove').addEventListener('click', () => {
+  if (ctxTarget) deleteAt(+ctxTarget.dataset.idx);
+  hideCtx();
+});
+document.getElementById('mi-quit').addEventListener('click', () => {
+  if (IS_NATIVE) window.webkit.messageHandlers.bridge.postMessage({ type: 'quit' });
+  hideCtx();
+});
+function hideCtx() { ctxmenu.style.display = 'none'; ctxTarget = null; }
+
+/* ---------- 显示 / 隐藏 ---------- */
+let editMode = false;
+function exitEditMode() {
+  closeAskBoxIfOpen();   // 关掉设置就收起输入框
+  clearDragHighlight();
+  if (editMode && IS_NATIVE && window.webkit) {
+    window.webkit.messageHandlers.bridge.postMessage({ type: 'edit', on: false });
+  }
+  editMode = false;
+  document.body.classList.remove('edit');
+}
+function toggleEditMode() {
+  editMode = !editMode;
+  hideHoverLabel();
+  updateSettingsUI();
+  document.body.classList.toggle('edit', editMode);
+  if (editMode) {
+    clearTimeout(hideTimer);
+    fan.classList.add('show');
+    document.body.classList.add('fan-open');
+  }
+  if (!editMode) closeAskBoxIfOpen();     // 退出编辑模式 → 输入框主动消失
+  if (IS_NATIVE) window.webkit.messageHandlers.bridge.postMessage({ type: 'edit', on: editMode });
+  showToast(editMode ? '🛠️' : '✅', editMode
+    ? '编辑模式 · 拖入链接或文件到空圈'
+    : '已退出编辑模式');
+}
+window.toggleEditMode = toggleEditMode;
+document.getElementById('plusBtn').addEventListener('click', e => {
+  e.stopPropagation();
+  toggleEditMode();
+});
+
+function showFan() {
+  clearTimeout(hideTimer);
+  fan.classList.add('show');
+  document.body.classList.add('fan-open');
+  // 入场错峰动画结束后清掉 delay，否则 hover 缩放也会被延迟
+  clearTimeout(showFan._st);
+  showFan._st = setTimeout(() => {
+    slotLayer.querySelectorAll('.slot').forEach(s => { s.style.transitionDelay = '0ms'; });
+  }, 620);
+}
+function scheduleHide() {
+  if (editMode) return;   // 编辑模式下保持展开
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    fan.classList.remove('show');
+    document.body.classList.remove('fan-open');
+    exitEditMode();
+  }, hideDelay * 1000);
+}
+
+if (!IS_NATIVE) {
+  hotzone.addEventListener('mouseenter', showFan);
+  hotzone.addEventListener('mouseleave', scheduleHide);
+  fan.addEventListener('mouseenter', showFan);
+  fan.addEventListener('mouseleave', scheduleHide);
+}
+
+document.addEventListener('mousemove', e => {
+  const d = Math.hypot(innerWidth - e.clientX, innerHeight - e.clientY);
+  cornerHint.classList.toggle('near', d < 260 && !fan.classList.contains('show'));
+});
+
+document.addEventListener('click', e => {
+  if (!IS_NATIVE && !fan.contains(e.target)) {
+    fan.classList.remove('show');
+    document.body.classList.remove('fan-open');
+    exitEditMode();
+  }
+  hideCtx();
+  // 点到输入框外面就收起它（输入框自身的事件已 stopPropagation）
+  if (askBox.classList.contains('show') && !askBox.contains(e.target)) closeAskBox();
+});
+if (!IS_NATIVE) document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    fan.classList.remove('show');
+    document.body.classList.remove('fan-open');
+    exitEditMode();
+    hideCtx();
+  }
+});
+
+let liveURLs = [];     // 正开着的「保持登录」窗口（由原生侧同步）
+let hideDelay = 0.6;   // 鼠标离开扇面后自动收起的延时（可设置）
+
+function setFanOpacity(a) {
+  document.documentElement.style.setProperty('--glass-alpha', String(a));
+}
+window.setFanOpacity = setFanOpacity;
+
+function itemsIndex() {
+  return JSON.stringify(items.map((it, i) => it ? { idx: i, name: it.name } : null).filter(Boolean));
+}
+window.itemsIndex = itemsIndex;
+
+function removeItemAt(idx) {
+  if (items[idx]) { items[idx] = null; save(); renderAll(); updateSettingsUI(); }
+}
+window.removeItemAt = removeItemAt;
+
+
+
+let currentOpacity = 0.45;   // 扇面不透明度（设置弧环可调）
+
+/* =========================================================
+ * 设置弧环：扇面外再加一层，滑块沿扇形弧度走
+ *   r=392 两条弧形滑块（不透明度 / 自动收起延时）
+ *   r=418 曲排标签
+ * ========================================================= */
+const SLIDERS = [
+  { key: 'opacity', a0: 16, a1: 42, r: 396, min: 0.10, max: 0.90, step: 0.01,
+    fmt: v => `不透明度 ${Math.round(v * 100)}%` },
+  { key: 'delay',   a0: 48, a1: 74, r: 396, min: 0.0,  max: 5.0,  step: 0.1,
+    fmt: v => v <= 0.05 ? '离开后立即收起' : `离开后收起 ${v.toFixed(1)}s` },
+];
+const angleAt = (px, py) => Math.atan2(CORNER - py, CORNER - px) * 180 / Math.PI;
+
+let settingsLayer = null;
+let settingsDefs = null;   // defs 引用（装饰函数在另一作用域，需要模块级变量）
+const sliderNodes = [];
+let dragSlider = null;      // 正在拖动的弧形滑块
+let dragMoved = false;
+
+/// 以角点为中心，把屏幕坐标换算成角度，映射到滑块取值
+function setSliderFromPoint(s, clientX, clientY) {
+  const rect = settingsLayer.getBoundingClientRect();
+  let a = angleAt(clientX - rect.left, clientY - rect.top);
+  a = Math.max(s.a0, Math.min(s.a1, a));
+  const raw = s.min + (a - s.a0) / (s.a1 - s.a0) * (s.max - s.min);
+  applySetting(s.key, Math.round(raw / s.step) * s.step, true);
+}
+
+/// 是否落在某条滑块的弧带内（半径 ±30px，角度在该弧段内）
+function sliderUnder(clientX, clientY) {
+  const rect = settingsLayer.getBoundingClientRect();
+  const px = clientX - rect.left, py = clientY - rect.top;
+  const a = angleAt(px, py);
+  const d = Math.hypot(CORNER - px, CORNER - py);
+  for (const s of SLIDERS) {
+    if (a >= s.a0 - 3 && a <= s.a1 + 3 && Math.abs(d - s.r) <= 30) return s;
+  }
+  return null;
+}
+
+/// 按角度找滑块：整块弧环都可按下（手指按在底板/标签上也算），
+/// 比只认 44px 宽的隐形描边宽容得多。
+function sliderAtAngle(clientX, clientY) {
+  const rect = settingsLayer.getBoundingClientRect();
+  const px = clientX - rect.left, py = clientY - rect.top;
+  const a = angleAt(px, py);
+  for (const s of SLIDERS) {
+    if (a >= s.a0 - 3 && a <= s.a1 + 3) return s;
+  }
+  return null;
+}
+
+function startDrag(s, clientX, clientY) {
+  dragSlider = s;
+  dragMoved = true;
+  setSliderFromPoint(s, clientX, clientY);
+}
+
+// 拖动开始后一直跟随到 mouseup：setSliderFromPoint 内部会把角度钳到 [a0,a1]。
+// 【不要】在这里判断"离开弧带就取消" —— 手抖导致径向偏 20px 就断，
+// 用户看到的现象就是"滑块拖不动"（这一版踩的就是这个坑）。
+document.addEventListener('mousemove', ev => {
+  if (!dragSlider) return;
+  setSliderFromPoint(dragSlider, ev.clientX, ev.clientY);
+});
+document.addEventListener('mouseup', () => { dragSlider = null; });
+document.addEventListener('mousemove', ev => { updateMove(ev); });
+document.addEventListener('mouseup', () => { endMove(); });
+// 指针移出窗口时 mouseup 收不到，兜底收尾
+document.addEventListener('mouseleave', () => { endMove(); });
+
+function buildSettingsLayer() {
+  settingsLayer = document.getElementById('settingsLayer');
+  settingsLayer.setAttribute('viewBox', `0 0 ${SIDE} ${SIDE}`);
+  settingsLayer.innerHTML = '';
+
+  // ① defs：设置环的材质（极淡渐变 + 柔和投影）
+  const defs = el('defs', {});
+  settingsDefs = defs;
+  settingsLayer.appendChild(defs);
+
+  const grad = el('linearGradient', { id: 'setPlateGrad', x1: '0', y1: '0', x2: '.9', y2: '1' });
+  grad.appendChild(el('stop', { offset: '0',    'class': 'p1' }));
+  grad.appendChild(el('stop', { offset: '0.45', 'class': 'p2' }));
+  grad.appendChild(el('stop', { offset: '0.78', 'class': 'p3' }));
+  grad.appendChild(el('stop', { offset: '1',    'class': 'p4' }));
+  defs.appendChild(grad);
+
+  const sh = el('filter', { id: 'setPlateShadow', x: '-15%', y: '-15%', width: '130%', height: '130%' });
+  sh.appendChild(el('feDropShadow', { dx: '0', dy: '2', stdDeviation: '5',
+                                      'flood-color': '#0a1220', 'flood-opacity': '0.18' }));
+  defs.appendChild(sh);
+
+  // ② 实体环：窄一档，和扇面之间留出空隙 —— 上一版贴着扇面，两块白糊成一坨
+  const plateHit = el('path', {
+    'class': 'plate', d: roundedSector(378, 434, FAN_START, FAN_END, 16),
+    filter: 'url(#setPlateShadow)',
+  });
+  plateHit.addEventListener('mousedown', ev => {
+    const s = sliderAtAngle(ev.clientX, ev.clientY);
+    if (s) { ev.preventDefault(); startDrag(s, ev.clientX, ev.clientY); }
+  });
+  settingsLayer.appendChild(plateHit);
+  settingsLayer.appendChild(el('path', { 'class': 'plateInner', d: roundedSector(380, 432, FAN_START + .6, FAN_END - .6, 16) }));
+  settingsLayer.appendChild(el('path', { 'class': 'plateEdge', d: roundedSector(377, 435, FAN_START, FAN_END, 17) }));
+
+  // ③ 弧形分隔线：把设置环按扇区等分
+  [30, 45, 60].forEach(a => {
+    const p0 = xy(382, a), p1 = xy(430, a);
+    settingsLayer.appendChild(el('line', {
+      'class': 'divider',
+      x1: p0.x.toFixed(1), y1: p0.y.toFixed(1), x2: p1.x.toFixed(1), y2: p1.y.toFixed(1),
+    }));
+  });
+
+  // ④ 曲排文字：文字沿弧形路径排布（textPath）
+  function curvedText(id, r, a0, a1, klass, text) {
+    defs.appendChild(el('path', { id, d: arcPath(r, a0, a1), fill: 'none' }));
+    const t = el('text', { 'class': klass });
+    const tp = el('textPath', { href: '#' + id, 'xlink:href': '#' + id,
+                                startOffset: '50%', 'text-anchor': 'middle' });
+    tp.textContent = text || '';
+    t.appendChild(tp);
+    settingsLayer.appendChild(t);
+    return tp;
+  }
+  SLIDERS.forEach(s => {
+    s.value = () => (s.key === 'opacity' ? currentOpacity : hideDelay);
+    settingsLayer.appendChild(el('path', { 'class': 'track', d: arcPath(s.r, s.a0, s.a1) }));
+    const fill = el('path', { 'class': 'fill', d: arcPath(s.r, s.a0, s.a1),
+                              pathLength: 100, 'stroke-dasharray': '0 100' });
+    const band = el('path', { 'class': 'band', d: arcPath(s.r, s.a0, s.a1) });
+    const knob = el('circle', { 'class': 'knob', r: 10 });
+    settingsLayer.appendChild(fill);
+    settingsLayer.appendChild(knob);
+    settingsLayer.appendChild(band);
+    band.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      startDrag(s, ev.clientX, ev.clientY);
+    });
+    // 标签沿弧排布（贴着弧度走），半径在弧带外缘
+    const label = curvedText('lbl-' + s.key, 418, s.a0, s.a1, 'cap', s.fmt(s.value()));
+    sliderNodes.push({ s, fill, knob, label });
+  });
+
+  updateSettingsUI();
+}
+
+function applySetting(key, value, fromUser) {
+  if (key === 'opacity') {
+    currentOpacity = Math.max(0.10, Math.min(0.90, value));
+    setFanOpacity(currentOpacity);
+    if (IS_NATIVE && fromUser) window.webkit.messageHandlers.bridge.postMessage({ type: 'setOpacity', v: currentOpacity });
+  } else if (key === 'delay') {
+    hideDelay = Math.max(0, Math.min(5, value));
+    if (IS_NATIVE && fromUser) window.webkit.messageHandlers.bridge.postMessage({ type: 'setDelay', v: hideDelay });
+  }
+  updateSettingsUI();
+}
+window.applySetting = applySetting;
+
+function applySettings(op, delay) {          // Swift 启动时下发已保存的值
+  currentOpacity = op;
+  hideDelay = delay;
+  setFanOpacity(op);
+  updateSettingsUI();
+}
+window.applySettings = applySettings;
+
+function updateSettingsUI() {
+  if (!settingsLayer) return;
+  sliderNodes.forEach(({ s, fill, knob, label }) => {
+    const v = s.value();
+    const t = (Math.max(s.min, Math.min(s.max, v)) - s.min) / (s.max - s.min);
+    fill.setAttribute('stroke-dasharray', `${(t * 100).toFixed(1)} 100`);
+    const p = xy(s.r, s.a0 + t * (s.a1 - s.a0));
+    knob.setAttribute('cx', p.x.toFixed(1));
+    knob.setAttribute('cy', p.y.toFixed(1));
+    label.textContent = s.fmt(v);   // label 为 textPath，直接改文字即可沿弧更新
+  });
+  renderDeleteChips();
+}
+
+function renderDeleteChips() { /* 删除仍在扇面内：编辑模式点格子上的红色 × */ }
+
+/* =========================================================
+ * 弧形名称条：悬停某个链接时，在扇形外部正中央显示名称（沿弧排布）
+ * ========================================================= */
+const HOVER_A = 45;
+let hoverLayer = null, hoverPlate = null, hoverArc = null, hoverTextPath = null;
+
+function buildHoverLayer() {
+  hoverLayer = document.getElementById('hoverLayer');
+  hoverLayer.setAttribute('viewBox', `0 0 ${SIDE} ${SIDE}`);
+  hoverLayer.innerHTML = '';
+  const defs = el('defs', {});
+  hoverArc = el('path', { id: 'hoverArcPath', fill: 'none' });
+  defs.appendChild(hoverArc);
+  hoverPlate = el('path', { 'class': 'hoverPlate' });
+  const t = el('text', { 'class': 'hoverCap' });
+  hoverTextPath = el('textPath', { href: '#hoverArcPath', 'xlink:href': '#hoverArcPath',
+                                   startOffset: '50%', 'text-anchor': 'middle' });
+  t.appendChild(hoverTextPath);
+  hoverLayer.appendChild(defs);
+  hoverLayer.appendChild(hoverPlate);
+  hoverLayer.appendChild(t);
+}
+
+/// 名称条自适应：先量出文字沿弧的真实长度，再反推需要的角度；
+/// 超长时从尾部截断加省略号，保证永远不超出扇面的角度范围。
+function showHoverLabel(name, deg) {
+  if (editMode || !hoverLayer) return;
+  const PAD = 28;                       // 文字两侧留白（弧长，px）
+  const MAX_HALF = 34;                  // 最大半角（度），约等于扇面可用弧长
+  const maxArc = (MAX_HALF * 2) * Math.PI / 180 * HOVER_R;
+
+  let text = String(name || '');
+  hoverTextPath.textContent = text;
+  let len = hoverTextPath.getComputedTextLength();
+
+  // 太长：逐字截断并补省略号，直到放得下
+  while (len + PAD > maxArc && text.length > 2) {
+    text = text.slice(0, -1);
+    hoverTextPath.textContent = text + '…';
+    len = hoverTextPath.getComputedTextLength();
+  }
+
+  // 真实弧长（含留白）→ 角度；太短也给一个下限，避免小圆点
+  const arc = Math.min(maxArc, len + PAD);
+  const half = Math.max(10, (arc / HOVER_R) * 180 / Math.PI / 2);
+  // 名称条跟着被悬停的格子走（外圈的图标离 45° 太远时会"看不见名字"）；
+  // 但限幅在 30°~60°，再往外弧排文字就竖起来了，反而不易读。
+  const center = Math.max(30, Math.min(60, Number.isFinite(deg) ? deg : HOVER_A));
+  const a0 = center - half, a1 = center + half;
+
+  // 弧长越长，弧带略微加厚，观感更协调
+  const thick = arc > 250 ? 32 : (arc > 150 ? 29 : 26);
+  // 弧带以文字所在半径为中心，文字居中、上下留白均匀
+  hoverPlate.setAttribute('d', roundedSector(HOVER_R - thick / 2, HOVER_R + thick / 2, a0, a1, 11));
+  hoverArc.setAttribute('d', arcPath(HOVER_R, a0, a1));
+  document.body.classList.add('hovering');
+}
+
+function hideHoverLabel() {
+  document.body.classList.remove('hovering');
+}
+window.showHoverLabel = showHoverLabel;
+window.hideHoverLabel = hideHoverLabel;
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+buildGlass();
+buildSlots();
+buildSettingsLayer();
+buildHoverLayer();
+
+// 浏览器预览：用 URL hash 直接进入某个状态（#open / #edit / #ask / #hover），便于分享与截图。
+// 原生模式不生效（原生有自己的呼出时序）。
+(function () {
+  if (IS_NATIVE) return;
+  const h = (location.hash || '').replace('#', '');
+  if (!h) return;
+  const openIt = () => {
+    document.body.classList.add('fan-open');
+    showFan();
+    if (location.search.indexOf('shot') >= 0) {
+      const t = document.querySelector('.hint');
+      if (t) t.style.display = 'none';
+    }
+    if (h === 'edit') toggleEditMode();
+    if (h === 'ask') {
+      const i = items.findIndex(x => !x);
+      if (i >= 0) openAskBox(i);
+    }
+    if (h === 'hover') {
+      const i = items.findIndex(x => x && x.name);
+      if (i >= 0) {
+        const s = slotEl(i);
+        showHoverLabel(items[i].name, s ? +s.dataset.deg : 45);
+      }
+    }
+  };
+  if (document.readyState === 'complete') setTimeout(openIt, 60);
+  else window.addEventListener('load', () => setTimeout(openIt, 60));
+})();
+</script>
+</body>
+</html>

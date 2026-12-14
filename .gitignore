@@ -1,0 +1,18 @@
+# SwiftPM
+.build/
+Package.resolved
+
+# build output
+dist/
+*.app
+
+# macOS
+.DS_Store
+
+# editors
+.vscode/
+.idea/
+*.xcuserstate
+
+# build fallback log
+.build-error.log
